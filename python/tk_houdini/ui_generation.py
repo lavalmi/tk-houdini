@@ -27,6 +27,28 @@ class AppCommandsUI(object):
         self._engine = engine
         self._commands = commands
 
+    def refresh(self, commands):
+        """
+        Refresh the UI with new commands after a context change.
+
+        This method invalidates cached data and updates the commands list.
+        Used when the engine supports context_change_allowed and doesn't
+        do a full restart on context switch.
+
+        :param commands: The new list of commands for the updated context.
+        """
+        self._commands = commands
+
+        # Invalidate cached data
+        if hasattr(self, "_context_name"):
+            del self._context_name
+        if hasattr(self, "_grouped_commands"):
+            del self._grouped_commands
+        if hasattr(self, "_context_commands"):
+            del self._context_commands
+        if hasattr(self, "_commands_by_app"):
+            del self._commands_by_app
+
     def _get_context_name(self):
         """Returns a display name for the current context"""
 
@@ -129,7 +151,7 @@ class AppCommandsMenu(AppCommandsUI):
         if not hasattr(self, "_context_commands"):
 
             # get the registered commands, grouped in the usual way.
-            (context_cmds, cmds_by_app, favourite_cmds) = self._group_commands()
+            context_cmds, cmds_by_app, favourite_cmds = self._group_commands()
 
             # ideally we'd mimic the static menu and have a context item
             # that contained a submenu with context-specific commands. this
@@ -176,7 +198,7 @@ class AppCommandsMenu(AppCommandsUI):
         # the dynamic menu is rebuilt on each click.
         if not hasattr(self, "_commands_by_app"):
 
-            (context_cmds, cmds_by_app, favourite_cmds) = self._group_commands()
+            context_cmds, cmds_by_app, favourite_cmds = self._group_commands()
 
             cmds = favourite_cmds
 
@@ -228,7 +250,7 @@ class AppCommandsMenu(AppCommandsUI):
         # http://www.sidefx.com/docs/houdini15.0/basics/config_menus
 
         # build the Shotgun menu
-        (root, shotgun_menu) = self._build_shotgun_menu_item()
+        root, shotgun_menu = self._build_shotgun_menu_item()
 
         # add the context menu
         context_menu = self._menuNode(
@@ -465,7 +487,7 @@ class AppCommandsShelf(AppCommandsUI):
         shelf_tools = []
         cmds_by_app = {}
 
-        (context_cmds, cmds_by_app, favourite_cmds) = self._group_commands()
+        context_cmds, cmds_by_app, favourite_cmds = self._group_commands()
 
         # add the context menu tools first
         self._engine.logger.debug("Creating context menu...")
@@ -804,7 +826,10 @@ def get_wrapped_panel_widget(engine, widget_class, bundle, title):
                 self._changing_stylesheet = False
             self._stylesheet_applied = True
 
-    return PanelWrapper()
+    panel_widget = PanelWrapper()
+    # Deleted by the engine when Houdini quits.
+    engine._add_panel_widget(panel_widget)
+    return panel_widget
 
 
 # -----------------------------------------------------------------------------

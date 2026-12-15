@@ -1,4 +1,4 @@
-# Copyright (c) 2017 Shotgun Software Inc.
+# Copyright (c) 2024 Shotgun Software Inc.
 #
 # CONFIDENTIAL AND PROPRIETARY
 #
@@ -20,7 +20,7 @@ import sys
 def plugin_startup():
 
     # construct the path to the plugin root's folder.
-    #      plugins/basic/python3.Xlibs/pythonrc.py
+    #      plugins/basic/python2.Xlibs/pythonrc.py
     #      -------------|
     # this part ^
 

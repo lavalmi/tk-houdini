@@ -12,6 +12,7 @@
 A Houdini engine for Tank.
 """
 
+import atexit
 import os
 import re
 import ctypes
@@ -22,11 +23,10 @@ import sgtk
 
 import hou
 
-
 # Houdini versions compatibility constants
 VERSION_OLDEST_COMPATIBLE = (18, 5)
-VERSION_OLDEST_SUPPORTED = (19, 5)
-VERSION_NEWEST_SUPPORTED = (21, 0)
+VERSION_OLDEST_SUPPORTED = (20, 0)
+VERSION_NEWEST_SUPPORTED = (22, 0)
 # Caution: make sure compatibility_dialog_min_version default value in info.yml
 # is equal to VERSION_NEWEST_SUPPORTED
 
@@ -37,6 +37,16 @@ class HoudiniEngine(sgtk.platform.Engine):
     """
 
     _pane_cache = dict()
+
+    @property
+    def context_change_allowed(self):
+        """
+        Whether the engine allows a context change without the need for a restart.
+
+        Enabling this allows self.parent.engine.context to remain valid after
+        a context change, since the engine is not destroyed and recreated.
+        """
+        return True
 
     @property
     def host_info(self):
@@ -76,6 +86,9 @@ class HoudiniEngine(sgtk.platform.Engine):
 
         # keep track of if a UI exists
         self._ui_enabled = hasattr(hou, "ui")
+
+        # The app widgets shown in Houdini panels, deleted when Houdini quits.
+        self._panel_widgets = []
 
         url_doc_supported_versions = "https://help.autodesk.com/view/SGDEV/ENU/?guid=SGD_si_integrations_engine_supported_versions_html"
 
@@ -375,11 +388,6 @@ Please report any issues to:
                 # 169562 (SG-40163).
                 hou.refreshStartupPathCacheDirectory(xml_tmp_dir)
 
-        # tell QT to interpret C strings as utf-8
-        utf8 = QtCore.QTextCodec.codecForName("utf-8")
-        QtCore.QTextCodec.setCodecForCStrings(utf8)
-        self.logger.debug("set utf-8 codec for widget text")
-
         # Typically we only call this method for engines which don't have a
         # well defined styling. Houdini appears to use stylesheets to handle
         # its styling which it conflicts with the toolkit strategy of using a
@@ -394,12 +402,62 @@ Please report any issues to:
         # Run a series of app instance commands at startup.
         self._run_app_instance_commands()
 
+        # Instantiate FlowHost if current context is configured with Flow
+        if hasattr(self.context, "flow_project_id") and self.context.flow_project_id:
+            self.logger.info("Instantiating Flow host as HoudiniHost...")
+            host_mod = self.import_module("flowam.host")
+            self._flow_host = host_mod.HoudiniHost()
+
+        if self.has_ui:
+            self._add_quit_callback()
+
+    def post_context_change(self, old_context, new_context):
+        """
+        Runs after a context change. Updates the menu and shelf to reflect
+        the new context, and reloads OTLs for apps that may only be active
+        in the new context (e.g. tk-houdini-alembicnode, tk-houdini-mantranode).
+
+        :param old_context: The context being changed away from.
+        :param new_context: The new context being changed to.
+        """
+        self.logger.debug("Post context change: %s -> %s" % (old_context, new_context))
+
+        tk_houdini = self.import_module("tk_houdini")
+        bootstrap = tk_houdini.bootstrap
+
+        # Reload OTLs so apps that only activate in a task context (e.g.
+        # alembic/mantra nodes) have their Digital Assets registered. Without
+        # this, context_change_allowed=True prevents post_app_init from being
+        # called again, leaving those OTLs uninstalled.
+        if bootstrap.g_temp_env in os.environ:
+            oplibrary_path = os.environ[bootstrap.g_temp_env].replace("\\", "/")
+            self._load_app_otls(oplibrary_path)
+
+        # Update the menu and shelf to reflect the new context
+        if self.has_ui:
+            # Get new commands for the updated context
+            commands = tk_houdini.get_registered_commands(self)
+            self._callback_map = dict((cmd.get_id(), cmd.callback) for cmd in commands)
+
+            # Update menu with new context
+            if hasattr(self, "_menu") and self._menu:
+                self._menu.refresh(commands)
+
+            # Update shelf with new context
+            if hasattr(self, "_shelf") and self._shelf:
+                self._shelf.refresh(commands)
+
     def destroy_engine(self):
         """
         Engine shutdown.
         """
 
         self.logger.debug("%s: Destroying..." % self)
+
+        # The quit callback is kept: the engine's panels and dialogs can stay
+        # open after it is destroyed, for example when a file outside of any
+        # Toolkit project is opened, and must still be deleted when Houdini
+        # quits.
 
         if hasattr(self, "_shelf") and self._shelf:
             # there doesn't appear to be a way to programmatically add a shelf
@@ -463,11 +521,16 @@ Please report any issues to:
             # information it needs to construct the proper panel widget, it
             # needs information that is only available when `show_panel` is
             # called via the callback. So, we set a flag that `show_panel` can
-            # use to short-circuit and return the info needed.
+            # use to short-circuit and store the info in a temporary location.
+            # This avoids corrupting the app's internal state (e.g., storing
+            # a dict where a widget is expected).
             self._panel_info_request = True
+            self._panel_info_result = None
             self.logger.debug("Retrieving panel widget for %s" % panel_id)
-            panel_info = panel_dict["callback"]()
+            panel_dict["callback"]()
+            panel_info = self._panel_info_result
             del self._panel_info_request
+            del self._panel_info_result
             return panel_info
 
         return None
@@ -494,11 +557,13 @@ Please report any issues to:
         widget_class constructor.
         """
 
-        # check to see if we just need to return the widget itself. Since we
+        # check to see if we just need to collect panel info. Since we
         # don't really have information about the panel outside of this call,
-        # we use a special flag to know when the info is needed and return it.
+        # we use a special flag to know when the info is needed. We store it
+        # in a temporary location and return None to avoid corrupting the
+        # app's internal state (e.g., _current_panel expecting a widget).
         if hasattr(self, "_panel_info_request") and self._panel_info_request:
-            return {
+            self._panel_info_result = {
                 "id": panel_id,
                 "title": title,
                 "bundle": bundle,
@@ -506,6 +571,7 @@ Please report any issues to:
                 "args": args,
                 "kwargs": kwargs,
             }
+            return None
 
         # try to locate the pane in the desktop and make it the current tab.
         for pane_tab in hou.ui.curDesktop().paneTabs():
@@ -575,6 +641,92 @@ Please report any issues to:
             self.logger.error("No callback found for id: %s" % cmd_id)
             return
         callback()
+
+    def _add_panel_widget(self, widget):
+        """
+        Keeps track of an app widget shown in a Houdini panel, so it can be
+        deleted when Houdini quits, see _destroy_panels.
+
+        :param widget: The app widget returned to Houdini by the panel.
+        """
+        from sgtk.platform.qt import shiboken
+
+        # Forget the widgets of panels that Houdini has already deleted.
+        self._panel_widgets = [
+            panel_widget
+            for panel_widget in self._panel_widgets
+            if shiboken.isValid(panel_widget)
+        ]
+        self._panel_widgets.append(widget)
+
+    def _add_quit_callback(self):
+        """
+        Registers a callback to delete the engine's Qt widgets when Houdini quits.
+
+        When it quits, Houdini calls deleteLater() on every top-level Qt widget
+        and deletes them all at once, in no particular order. This crashes
+        Houdini if a QCompleter popup, which is a top-level widget, is deleted
+        before the Toolkit widget that owns the QCompleter: the QCompleter then
+        deletes its popup a second time. Deleting the Toolkit widgets first
+        avoids this.
+
+        Python's atexit callbacks run on every quit, after the save-changes
+        prompt, and before Houdini deletes the top-level Qt widgets, unlike the
+        BeforeQuit hip file event, which is triggered before the prompt, and not
+        at all by hou.exit(suppress_save_prompt=True).
+        """
+        atexit.register(self._destroy_widgets_on_quit)
+
+    def _destroy_panels(self):
+        """
+        Closes the app widgets shown in Houdini panels and deletes their child
+        widgets.
+
+        Houdini keeps a pointer to the widget returned by a panel, and uses it
+        when it destroys the panel after the Qt widgets are deleted. So the
+        app widget itself is kept, and only its contents, such as search fields
+        with a QCompleter, are deleted. The Houdini panels are kept too, so
+        Houdini saves them in its desktop and shows them again at the next
+        launch.
+        """
+        from sgtk.platform.qt import QtCore, QtGui, shiboken
+
+        panel_widgets = self._panel_widgets
+        self._panel_widgets = []
+        for widget in panel_widgets:
+            if not shiboken.isValid(widget):
+                continue
+            self.logger.debug(
+                "Deleting the child widgets of panel widget %s." % type(widget).__name__
+            )
+            # Let the app shut down as when the user closes the panel, without
+            # deleting the app widget, which Houdini deletes itself.
+            widget.setAttribute(QtCore.Qt.WA_DeleteOnClose, False)
+            widget.close()
+            for child in widget.children():
+                if child.isWidgetType() and shiboken.isValid(child):
+                    shiboken.delete(child)
+            # Delete the remaining QCompleters, owned by the app widget itself
+            # or by a child that is not a widget, which delete their popup.
+            for completer in widget.findChildren(QtGui.QCompleter):
+                if shiboken.isValid(completer):
+                    shiboken.delete(completer)
+
+    def _destroy_widgets_on_quit(self):
+        """
+        Deletes the engine's Qt widgets when Houdini quits, see
+        _add_quit_callback.
+        """
+        self.logger.debug("Deleting Toolkit widgets before Houdini quits.")
+        # Exceptions must not escape a callback while Houdini quits.
+        try:
+            self._destroy_qt_dialogs()
+        except Exception:
+            self.logger.exception("Could not delete the dialogs on Houdini exit.")
+        try:
+            self._destroy_panels()
+        except Exception:
+            self.logger.exception("Could not delete the panels on Houdini exit.")
 
     def _safe_path_join(self, *args):
         """
